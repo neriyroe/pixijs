@@ -1,10 +1,10 @@
 import { uid } from '../../../utils/data/uid';
 import { ViewableBuffer } from '../../../utils/data/ViewableBuffer';
 import { deprecation } from '../../../utils/logging/deprecation';
-import { GlobalResourceRegistry } from '../../../utils/pool/GlobalResourceRegistry';
 import { fastCopy } from '../../renderers/shared/buffer/utils/fastCopy';
 import { type BLEND_MODES } from '../../renderers/shared/state/const';
 import { getAdjustedBlendModeBlend } from '../../renderers/shared/state/getAdjustedBlendModeBlend';
+import { RendererType } from '../../renderers/types';
 import { getMaxTexturesPerBatch } from '../gl/utils/maxRecommendedTextures';
 import { BatchTextureArray } from './BatchTextureArray';
 
@@ -25,7 +25,7 @@ import type { Texture } from '../../renderers/shared/texture/Texture';
 export type BatchAction = 'startBatch' | 'renderBatch';
 
 /**
- * A batch pool is used to store batches when they are not currently in use.
+ * The batcher reuses draw instructions across rebuilds.
  * @category rendering
  * @advanced
  */
@@ -34,11 +34,6 @@ export class Batch implements Instruction
     public renderPipeId = 'batch';
     public action: BatchAction = 'startBatch';
 
-    // TODO - eventually this could be useful for flagging batches as dirty and then only rebuilding those ones
-    // public elementStart = 0;
-    // public elementSize = 0;
-
-    // for drawing..
     public start = 0;
     public size = 0;
     public textures: BatchTextureArray = new BatchTextureArray();
@@ -48,62 +43,31 @@ export class Batch implements Instruction
 
     public canBundle = true;
 
-    /**
-     * breaking rules slightly here in the name of performance..
-     * storing references to these bindgroups here is just faster for access!
-     * keeps a reference to the GPU bind group to set when rendering this batch for WebGPU. Will be null is using WebGL.
-     */
-    public gpuBindGroup: GPUBindGroup;
-    /**
-     * breaking rules slightly here in the name of performance..
-     * storing references to these bindgroups here is just faster for access!
-     * keeps a reference to the bind group to set when rendering this batch for WebGPU. Will be null if using WebGl.
-     */
-    public bindGroup: BindGroup;
+    /** Optional native handle for custom adaptors. The built-in encoder owns its binding state. */
+    public gpuBindGroup: GPUBindGroup = null;
+    /** Texture resources shared by WebGPU draws. */
+    public bindGroup: BindGroup = null;
 
     public batcher: Batcher;
     /** Elements contained in this batch. Used by the Canvas renderer. */
-    public elements: BatchableElement[];
+    public elements: BatchableElement[] = [];
 
-    public destroy()
+    /** Release scene references when the owning batcher starts a new instruction set. */
+    public reset(): void
     {
-        this.textures = null;
+        this.textures.clear();
+        this.elements.length = 0;
         this.gpuBindGroup = null;
         this.bindGroup = null;
         this.batcher = null;
+    }
+
+    public destroy()
+    {
+        this.reset();
+        this.textures = null;
         this.elements = null;
     }
-}
-
-// inlined pool for SPEEEEEEEEEED :D
-const batchPool: Batch[] = [];
-let batchPoolIndex = 0;
-
-GlobalResourceRegistry.register({
-    clear: () =>
-    {
-        // check if the first element has a destroy method
-        if (batchPool.length > 0)
-        {
-            for (const item of batchPool)
-            {
-                if (item) item.destroy();
-            }
-        }
-        batchPool.length = 0; // clear the array
-        batchPoolIndex = 0;
-    },
-});
-
-function getBatchFromPool()
-{
-    return batchPoolIndex > 0 ? batchPool[--batchPoolIndex] : new Batch();
-}
-
-function returnBatchToPool(batch: Batch)
-{
-    batch.elements = null;
-    batchPool[batchPoolIndex++] = batch;
 }
 
 /**
@@ -271,8 +235,6 @@ export interface BatchableMeshElement extends BatchableElement
     packAsQuad: false;
 }
 
-let BATCH_TICK = 0;
-
 /**
  * The options for the batcher.
  * @category rendering
@@ -323,8 +285,20 @@ export abstract class Batcher
     /** The starting index of elements in the current batch. */
     public elementStart: number;
 
-    /** Indicates whether the batch data has been modified and needs updating. */
-    public dirty = true;
+    private _dirtyStart = 0;
+    private _dirtyEnd = Infinity;
+
+    /** A rebuild dirties the whole batch. Retained elements dirty only their own attribute words. */
+    public get dirty(): boolean
+    {
+        return this._dirtyStart < this._dirtyEnd;
+    }
+
+    public set dirty(value: boolean)
+    {
+        this._dirtyStart = value ? 0 : Infinity;
+        this._dirtyEnd = value ? Infinity : 0;
+    }
 
     private _comparisonBuffer: ViewableBuffer;
 
@@ -335,6 +309,7 @@ export abstract class Batcher
     public batches: Batch[] = [];
 
     private _elements: BatchableElement[] = [];
+    private _collectElements = true;
 
     private _batchIndexStart: number;
     private _batchIndexSize: number;
@@ -409,8 +384,10 @@ export abstract class Batcher
         this.maxTextures = maxTextures;
     }
 
-    public begin()
+    /** @param rendererType - WebGPU consumes packed vertices directly. */
+    public begin(rendererType?: RendererType)
     {
+        this._collectElements = rendererType !== RendererType.WEBGPU;
         this.elementSize = 0;
         this.elementStart = 0;
         this.indexSize = 0;
@@ -418,7 +395,7 @@ export abstract class Batcher
 
         for (let i = 0; i < this.batchIndex; i++)
         {
-            returnBatchToPool(this.batches[i]);
+            this.batches[i].reset();
         }
 
         this.batchIndex = 0;
@@ -455,7 +432,10 @@ export abstract class Batcher
         return true;
     }
 
-    /** Packs current attributes, optionally retaining the buffer when the packed bytes match. */
+    /**
+     * @param batchableObject - Retained element to repack.
+     * @param skipUnchanged - Suppress uploads when the packed bytes match.
+     */
     public updateElement(batchableObject: BatchableElement, skipUnchanged = false): boolean
     {
         const length = batchableObject.attributeSize * this.vertexSize;
@@ -512,9 +492,27 @@ export abstract class Batcher
             for (let i = 0; i < length; i++) destination[offset + i] = packed[i];
         }
 
-        this.dirty = true;
+        const start = batchableObject._attributeStart;
+
+        if (start < this._dirtyStart) this._dirtyStart = start;
+        if (start + length > this._dirtyEnd) this._dirtyEnd = start + length;
 
         return true;
+    }
+
+    /** Coalesce edits into one aligned buffer write per upload. */
+    public upload(): void
+    {
+        if (!this.dirty) return;
+
+        const buffer = this.geometry.buffers[0];
+
+        // A deferred upload (e.g. WebGL) may still need words outside this edit.
+        const start = buffer._updateID ? 0 : this._dirtyStart;
+        const end = buffer._updateID ? this.attributeSize : Math.min(this._dirtyEnd, this.attributeSize);
+
+        this.dirty = false;
+        if (end > start) buffer.update((end - start) * 4, start * 4);
     }
 
     /**
@@ -529,10 +527,8 @@ export abstract class Batcher
         // length 0??!! (we broke without adding anything)
         if (!elements[this.elementStart]) return;
 
-        let batch = getBatchFromPool();
+        let batch = this._nextBatch();
         let textureBatch = batch.textures;
-
-        textureBatch.clear();
 
         const firstElement = elements[this.elementStart];
         let blendMode = getAdjustedBlendModeBlend(firstElement.blendMode, firstElement.texture._source);
@@ -556,7 +552,6 @@ export abstract class Batcher
         let start = this._batchIndexStart;
 
         let action: BatchAction = 'startBatch';
-        let batchElements: BatchableElement[] = [];
 
         const maxTextures = this.maxTextures;
 
@@ -573,82 +568,29 @@ export abstract class Batcher
 
             const breakRequired = blendMode !== adjustedBlendMode || topology !== element.topology;
 
-            if (source._batchTick === BATCH_TICK && !breakRequired)
+            if (breakRequired || source._batchTick !== textureBatch.uid)
             {
-                element._textureId = source._textureBindLocation;
-
-                size += element.indexSize;
-
-                if (element.packAsQuad)
+                if (breakRequired || textureBatch.count >= maxTextures)
                 {
-                    this.packQuadAttributes(
-                        element as BatchableQuadElement,
-                        f32, u32,
-                        element._attributeStart, element._textureId
-                    );
-                    this.packQuadIndex(
-                        indexBuffer,
-                        element._indexStart,
-                        element._attributeStart / this.vertexSize
-                    );
-                }
-                else
-                {
-                    this.packAttributes(
-                        element as BatchableMeshElement,
-                        f32, u32,
-                        element._attributeStart,
-                        element._textureId
-                    );
-                    this.packIndex(
-                        element as BatchableMeshElement,
-                        indexBuffer,
-                        element._indexStart,
-                        element._attributeStart / this.vertexSize
-                    );
+                    this._finishBatch(batch, start, size - start, blendMode, topology, instructionSet, action);
+
+                    action = 'renderBatch';
+                    start = size;
+                    blendMode = adjustedBlendMode;
+                    topology = element.topology;
+                    batch = this._nextBatch();
+                    textureBatch = batch.textures;
                 }
 
-                element._batch = batch;
-                batchElements.push(element);
-
-                continue;
+                source._batchTick = textureBatch.uid;
+                source._textureBindLocation = textureBatch.count;
+                textureBatch.ids[source.uid] = textureBatch.count;
+                textureBatch.textures[textureBatch.count++] = source;
             }
 
-            source._batchTick = BATCH_TICK;
-
-            if (textureBatch.count >= maxTextures || breakRequired)
-            {
-                this._finishBatch(
-                    batch,
-                    start,
-                    size - start,
-                    textureBatch,
-                    blendMode,
-                    topology,
-                    instructionSet,
-                    action,
-                    batchElements
-                );
-
-                action = 'renderBatch';
-                start = size;
-                // create a batch...
-                blendMode = adjustedBlendMode;
-                topology = element.topology;
-
-                batch = getBatchFromPool();
-                textureBatch = batch.textures;
-                textureBatch.clear();
-                batchElements = [];
-
-                ++BATCH_TICK;
-            }
-
-            element._textureId = source._textureBindLocation = textureBatch.count;
-            textureBatch.ids[source.uid] = textureBatch.count;
-            textureBatch.textures[textureBatch.count++] = source;
+            element._textureId = source._textureBindLocation;
             element._batch = batch;
-            batchElements.push(element);
+            if (this._collectElements) batch.elements.push(element);
 
             size += element.indexSize;
 
@@ -683,20 +625,8 @@ export abstract class Batcher
 
         if (textureBatch.count > 0)
         {
-            this._finishBatch(
-                batch,
-                start,
-                size - start,
-                textureBatch,
-                blendMode,
-                topology,
-                instructionSet,
-                action,
-                batchElements
-            );
-
+            this._finishBatch(batch, start, size - start, blendMode, topology, instructionSet, action);
             start = size;
-            ++BATCH_TICK;
         }
 
         this.elementStart = this.elementSize;
@@ -704,34 +634,31 @@ export abstract class Batcher
         this._batchIndexSize = size;
     }
 
+    private _nextBatch(): Batch
+    {
+        this.batches[this.batchIndex] ??= new Batch();
+
+        return this.batches[this.batchIndex];
+    }
+
     private _finishBatch(
         batch: Batch,
         indexStart: number,
         indexSize: number,
-        textureBatch: BatchTextureArray,
         blendMode: BLEND_MODES,
         topology: Topology,
         instructionSet: InstructionSet,
-        action: BatchAction,
-        elements?: BatchableElement[]
+        action: BatchAction
     )
     {
-        batch.gpuBindGroup = null;
-        batch.bindGroup = null;
         batch.action = action;
-
         batch.batcher = this;
-        batch.textures = textureBatch;
         batch.blendMode = blendMode;
         batch.topology = topology;
         batch.start = indexStart;
         batch.size = indexSize;
-        batch.elements = elements;
 
-        ++BATCH_TICK;
-
-        // track for returning later!
-        this.batches[this.batchIndex++] = batch;
+        this.batchIndex++;
         instructionSet.add(batch);
     }
 
@@ -836,9 +763,9 @@ export abstract class Batcher
     {
         if (this.batches === null) return;
 
-        for (let i = 0; i < this.batchIndex; i++)
+        for (let i = 0; i < this.batches.length; i++)
         {
-            returnBatchToPool(this.batches[i]);
+            this.batches[i].destroy();
         }
 
         this.batches = null;

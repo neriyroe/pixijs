@@ -10,6 +10,19 @@ import { resetUids } from '~/utils';
 
 describe('BindGroup', () =>
 {
+    it('keys GPU lookups by layout and refreshes after resource changes', () =>
+    {
+        const buffer = new Buffer({ data: new Float32Array(4), usage: BufferUsage.UNIFORM });
+        const group = new BindGroup({ 0: buffer });
+        const key = group._getCacheKey(1);
+
+        expect(group._getCacheKey(2)).not.toBe(key);
+        expect(group._getCacheKey(1)).toBe(key);
+
+        buffer.unload();
+        expect(group._getCacheKey(1)).not.toBe(key);
+    });
+
     it('should init correctly', () =>
     {
         const buffer = new Buffer({

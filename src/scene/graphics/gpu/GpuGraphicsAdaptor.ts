@@ -1,6 +1,6 @@
 import { ExtensionType } from '../../../extensions/Extensions';
 import { Matrix } from '../../../maths/matrix/Matrix';
-import { getTextureBatchBindGroup } from '../../../rendering/batcher/gpu/getTextureBatchBindGroup';
+import { getBatchBindGroup } from '../../../rendering/batcher/gpu/getTextureBatchBindGroup';
 import { compileHighShaderGpuProgram } from '../../../rendering/high-shader/compileHighShaderToProgram';
 import { colorBit } from '../../../rendering/high-shader/shader-bits/colorBit';
 import { generateTextureBatchBit } from '../../../rendering/high-shader/shader-bits/generateTextureBatchBit';
@@ -115,24 +115,8 @@ export class GpuGraphicsAdaptor implements GraphicsAdaptor
                 );
             }
 
-            shader.groups[1] = batch.bindGroup;
-
-            if (!batch.gpuBindGroup)
-            {
-                const textureBatch = batch.textures;
-
-                batch.bindGroup = getTextureBatchBindGroup(
-                    textureBatch.textures,
-                    textureBatch.count,
-                    this._maxTextures
-                );
-
-                batch.gpuBindGroup = renderer.bindGroup.getBindGroup(
-                    batch.bindGroup, shader.gpuProgram, 1
-                );
-            }
-
-            encoder.setBindGroup(1, batch.bindGroup, shader.gpuProgram);
+            shader.groups[1] = getBatchBindGroup(batch, this._maxTextures);
+            encoder.setBindGroup(1, shader.groups[1], shader.gpuProgram);
 
             encoder.renderPassEncoder.drawIndexed(batch.size, 1, batch.start);
         }

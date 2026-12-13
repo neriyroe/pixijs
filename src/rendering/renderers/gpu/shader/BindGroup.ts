@@ -80,6 +80,7 @@ export class BindGroup
             }
 
             this._keyValue = keyParts.join('|');
+            this._cacheLayout = null;
         }
 
         return this._keyValue;
@@ -87,6 +88,25 @@ export class BindGroup
 
     private _keyValue: string;
     private _dirty = true;
+    private _cacheLayout: number;
+    private _cacheKey: string;
+
+    /**
+     * @param layout - Program layout and binding slot.
+     * @internal
+     */
+    public _getCacheKey(layout: number): string
+    {
+        const resources = this._key;
+
+        if (layout !== this._cacheLayout)
+        {
+            this._cacheLayout = layout;
+            this._cacheKey = `${resources}:${layout}`;
+        }
+
+        return this._cacheKey;
+    }
 
     /**
      * Create a new instance of the Bind Group.

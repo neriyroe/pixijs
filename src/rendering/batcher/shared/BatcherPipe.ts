@@ -84,7 +84,7 @@ export class BatcherPipe implements InstructionPipe<Batch>, BatchPipe
 
         for (const i in this._activeBatches)
         {
-            this._activeBatches[i].begin();
+            this._activeBatches[i].begin(this.renderer.type);
         }
     }
 
@@ -100,7 +100,7 @@ export class BatcherPipe implements InstructionPipe<Batch>, BatchPipe
             {
                 batch = this._activeBatches[batchableObject.batcherName]
                     = BatcherPipe.getBatcher(batchableObject.batcherName, this.renderer.limits.maxBatchableTextures);
-                batch.begin();
+                batch.begin(this.renderer.type);
             }
 
             this._activeBatch = batch;
@@ -137,15 +137,7 @@ export class BatcherPipe implements InstructionPipe<Batch>, BatchPipe
 
         for (const i in batchers)
         {
-            const batcher = batchers[i as keyof typeof batchers];
-            const geometry = batcher.geometry;
-
-            if (batcher.dirty)
-            {
-                batcher.dirty = false;
-
-                geometry.buffers[0].update(batcher.attributeSize * 4);
-            }
+            batchers[i as keyof typeof batchers].upload();
         }
     }
 

@@ -122,6 +122,7 @@ describeLocalOnly('BindGroupSystem cache sweep', () =>
         renderer.gc.run();
 
         expect(liveEntries()).toHaveLength(0);
+        expect(renderer.bindGroup['_keysByResource'].size).toBe(0);
 
         expect(() => renderer.render(sprite)).not.toThrow();
         expect(liveEntries()).toHaveLength(count);

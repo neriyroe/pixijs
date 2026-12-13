@@ -4,28 +4,28 @@ import { Texture } from '../../renderers/shared/texture/Texture';
 import type { BindResource } from '../../renderers/gpu/shader/BindResource';
 import type { TEXTURE_FORMATS } from '../../renderers/shared/texture/const';
 import type { TextureSource } from '../../renderers/shared/texture/sources/TextureSource';
+import type { Batch } from '../shared/Batcher';
 
 const cachedGroups: Record<number, BindGroup> = {};
 
 /** A cached batch releases all bindings when any of its textures is destroyed. */
 class TextureBatchBindGroup extends BindGroup
 {
-    constructor(resources: Record<string, BindResource>, private readonly cacheKey: number)
+    constructor(resources: Record<string, BindResource>, private readonly _batchKey: number)
     {
         super(resources);
     }
 
     protected override onResourceChange(resource: BindResource): void
     {
-        if (resource.destroyed)
-            this.destroy();
-        else
-            super.onResourceChange(resource);
+        if (resource.destroyed) this.destroy();
+        else super.onResourceChange(resource);
     }
 
+    /** @internal */
     public override destroy(): void
     {
-        if (cachedGroups[this.cacheKey] === this) delete cachedGroups[this.cacheKey];
+        if (cachedGroups[this._batchKey] === this) delete cachedGroups[this._batchKey];
 
         super.destroy();
     }
@@ -53,13 +53,30 @@ export function clearTextureBatchBindGroups(format: TEXTURE_FORMATS): void
             const resource = group.resources[index];
 
             if (resource && (resource._resourceType !== 'textureSource' || (resource as TextureSource).format !== format))
+            {
                 continue;
+            }
 
             group.destroy();
             delete cachedGroups[key];
             break;
         }
     }
+}
+
+/**
+ * @param batch - Current draw batch.
+ * @param maxTextures - Texture slots in the active shader.
+ * @internal
+ */
+export function getBatchBindGroup(batch: Batch, maxTextures: number): BindGroup
+{
+    if (!batch.bindGroup?.resources)
+    {
+        batch.bindGroup = getTextureBatchBindGroup(batch.textures.textures, batch.textures.count, maxTextures);
+    }
+
+    return batch.bindGroup;
 }
 
 /**
@@ -70,7 +87,8 @@ export function clearTextureBatchBindGroups(format: TEXTURE_FORMATS): void
  */
 export function getTextureBatchBindGroup(textures: TextureSource[], size: number, maxTextures: number)
 {
-    let uid = 2166136261; // FNV-1a 32-bit offset basis
+    // The shader's texture limit determines how many padding slots the bind group needs.
+    let uid = Math.imul(2166136261 ^ maxTextures, 16777619);
 
     for (let i = 0; i < size; i++)
     {

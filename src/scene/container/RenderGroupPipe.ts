@@ -98,7 +98,7 @@ export class RenderGroupPipe implements InstructionPipe<RenderGroup>
         this._renderer.renderPipes.blendMode.popBlendMode(instructionSet);
     }
 
-    /** Draws every stale cache texture `renderGroup` composites, innermost first, ahead of the pass that composites them. */
+    /** @param renderGroup - Refresh its stale cache textures innermost first, ahead of compositing. */
     public renderCacheTextures(renderGroup: RenderGroup): void
     {
         const stale = this._stale;
@@ -153,7 +153,7 @@ export class RenderGroupPipe implements InstructionPipe<RenderGroup>
 
         if (sprite._batcher.updateElement(sprite, true))
         {
-            sprite._batcher.geometry.buffers[0].update();
+            sprite._batcher.upload();
         }
     }
 

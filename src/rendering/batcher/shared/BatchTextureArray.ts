@@ -1,3 +1,5 @@
+import { uid } from '../../../utils/data/uid';
+
 import type { TextureSource } from '../../renderers/shared/texture/sources/TextureSource';
 
 /**
@@ -7,6 +9,9 @@ import type { TextureSource } from '../../renderers/shared/texture/sources/Textu
  */
 export class BatchTextureArray
 {
+    /** @internal */
+    public readonly uid = uid('textureBatch');
+
     /** Inside textures array. */
     public textures: TextureSource[];
 
@@ -29,6 +34,7 @@ export class BatchTextureArray
         {
             const t = this.textures[i];
 
+            if (t._batchTick === this.uid) t._batchTick = -1;
             this.textures[i] = null;
             this.ids[t.uid] = null;
         }

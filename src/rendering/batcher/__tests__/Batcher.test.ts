@@ -1,8 +1,42 @@
 import '~/rendering/renderers/shared/texture/sources/ImageSource';
+import { BatchGeometry } from '../shared/BatchGeometry';
 import { TestBatcher } from './TestBatcher';
+import { BatchableSprite } from '~/scene';
 
 describe('Batcher', () =>
 {
+    it('coalesces retained sprite edits without losing a deferred upload', () =>
+    {
+        const batcher = new TestBatcher({ maxTextures: 16, attributesInitialSize: 120 });
+        const sprites = Array.from({ length: 5 }, () => new BatchableSprite());
+
+        batcher.geometry = new BatchGeometry();
+        batcher.vertexSize = 6;
+        batcher.begin();
+        sprites.forEach((sprite) => batcher.add(sprite));
+
+        const buffer = batcher.geometry.buffers[0];
+        const update = jest.spyOn(buffer, 'update');
+
+        buffer.setDataWithSize(batcher.attributeBuffer.float32View, batcher.attributeSize, false);
+        batcher.upload();
+        expect(update).toHaveBeenLastCalledWith(480, 0);
+
+        buffer._updateID = 0;
+        batcher.updateElement(sprites[3]);
+        batcher.updateElement(sprites[1]);
+        batcher.upload();
+        expect(update).toHaveBeenLastCalledWith(288, 96);
+
+        expect(batcher.updateElement(sprites[1], true)).toBeFalse();
+        batcher.upload();
+        expect(update).toHaveBeenCalledTimes(2);
+
+        batcher.updateElement(sprites[4]);
+        batcher.upload();
+        expect(update).toHaveBeenLastCalledWith(480, 0);
+    });
+
     it('should ensure attribute size and resize correctly', () =>
     {
         const batcher = new TestBatcher({

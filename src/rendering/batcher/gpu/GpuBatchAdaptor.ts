@@ -1,6 +1,5 @@
 import { ExtensionType } from '../../../extensions/Extensions';
-import { State } from '../../renderers/shared/state/State';
-import { getTextureBatchBindGroup } from './getTextureBatchBindGroup';
+import { getBatchBindGroup } from './getTextureBatchBindGroup';
 
 import type { GpuEncoderSystem } from '../../renderers/gpu/GpuEncoderSystem';
 import type { WebGPURenderer } from '../../renderers/gpu/WebGPURenderer';
@@ -8,8 +7,6 @@ import type { Geometry } from '../../renderers/shared/geometry/Geometry';
 import type { Shader } from '../../renderers/shared/shader/Shader';
 import type { Batch } from '../shared/Batcher';
 import type { BatcherAdaptor, BatcherPipe } from '../shared/BatcherPipe';
-
-const tempState = State.for2d();
 
 /**
  * A BatcherAdaptor that uses the GPU to render batches.
@@ -40,27 +37,7 @@ export class GpuBatchAdaptor implements BatcherAdaptor
 
         encoder.setGeometry(geometry, program);
 
-        tempState.blendMode = 'normal';
-
-        // this just initiates the pipeline, so we can then set bind groups on it
-        renderer.pipeline.getPipeline(
-            geometry,
-            program,
-            tempState,
-            undefined,
-            shader._overrides,
-        );
-
-        const globalUniformsBindGroup = renderer.globalUniforms.bindGroup;
-
-        // low level - we need to reset the bind group at location 1 to null
-        // this is because we directly manipulate the bound buffer in the execute function for
-        // performance reasons.
-        // setting it to null ensures that the next bind group we set at location 1 will
-        // be the one we want.
-        encoder.resetBindGroup(1);
-
-        encoder.setBindGroup(0, globalUniformsBindGroup, program);
+        encoder.setBindGroup(0, renderer.globalUniforms.bindGroup, program);
     }
 
     public execute(batchPipe: BatcherPipe, batch: Batch): void
@@ -69,36 +46,15 @@ export class GpuBatchAdaptor implements BatcherAdaptor
         const renderer = batchPipe.renderer as WebGPURenderer;
         const encoder = renderer.encoder as GpuEncoderSystem;
 
-        if (!batch.bindGroup)
-        {
-            const textureBatch = batch.textures;
-
-            batch.bindGroup = getTextureBatchBindGroup(
-                textureBatch.textures,
-                textureBatch.count,
-                renderer.limits.maxBatchableTextures
-            );
-        }
-
-        tempState.blendMode = batch.blendMode;
-
-        const gpuBindGroup = renderer.bindGroup.getBindGroup(
-            batch.bindGroup, program, 1
-        );
-
-        const pipeline = renderer.pipeline.getPipeline(
+        batchPipe.state.blendMode = batch.blendMode;
+        encoder.setPipelineFromGeometryProgramAndState(
             this._geometry,
             program,
-            tempState,
+            batchPipe.state,
             batch.topology,
             this._shader._overrides,
         );
-
-        batch.bindGroup._touch(renderer.gc.now);
-
-        encoder.setPipeline(pipeline);
-
-        encoder.renderPassEncoder.setBindGroup(1, gpuBindGroup);
+        encoder.setBindGroup(1, getBatchBindGroup(batch, renderer.limits.maxBatchableTextures), program);
         encoder.renderPassEncoder.drawIndexed(batch.size, 1, batch.start);
     }
 }

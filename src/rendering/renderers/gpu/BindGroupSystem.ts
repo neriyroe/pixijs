@@ -29,7 +29,13 @@ class GpuBindGroupEntry implements GCable
     public readonly _gpuData: GCable['_gpuData'] = null;
     public readonly resources: BindResource[];
 
-    constructor(gpuBindGroup: GPUBindGroup, now: number, resources: BindResource[])
+    constructor(
+        gpuBindGroup: GPUBindGroup,
+        now: number,
+        resources: BindResource[],
+        public readonly key: string,
+        private readonly _release: (entry: GpuBindGroupEntry) => void,
+    )
     {
         this.gpuBindGroup = gpuBindGroup;
         this._gcLastUsed = now;
@@ -43,7 +49,10 @@ class GpuBindGroupEntry implements GCable
      */
     public unload(): void
     {
+        if (!this.gpuBindGroup) return;
+
         this.gpuBindGroup = null;
+        this._release(this);
     }
 }
 
@@ -93,7 +102,7 @@ export class BindGroupSystem implements System
         // Two programs with different layouts cannot share a GPUBindGroup,
         // even if they use the same resources.
         // Bit shift combines layoutKey and groupIndex into single number (groupIndex < 16)
-        const key = `${bindGroup._key}:${(program._layoutKey << 4) | groupIndex}`;
+        const key = bindGroup._getCacheKey((program._layoutKey << 4) | groupIndex);
         const entry = this._hash[key];
 
         // a swept slot holds null rather than being deleted, so this covers both kinds of miss
@@ -200,7 +209,7 @@ export class BindGroupSystem implements System
             entries,
         });
 
-        this._hash[key] = new GpuBindGroupEntry(gpuBindGroup, renderer.gc.now, tracked);
+        this._hash[key] = new GpuBindGroupEntry(gpuBindGroup, renderer.gc.now, tracked, key, this._release);
 
         for (let i = 0; i < tracked.length; i++) this._track(tracked[i], key);
 
@@ -234,7 +243,18 @@ export class BindGroupSystem implements System
         this._keysByResource.clear();
     }
 
-    /** A resource that re-keys (resized, unloaded or destroyed) strands every group cached under its old id. */
+    // Both GC sweeps and resource changes must release the reverse lookup and its listeners.
+    private readonly _release = (entry: GpuBindGroupEntry): void =>
+    {
+        for (const resource of entry.resources)
+        {
+            const keys = this._keysByResource.get(resource);
+
+            if (keys?.delete(entry.key) && keys.size === 0) this._untrack(resource);
+        }
+    };
+
+    // Resizing, unloading or destroying a resource invalidates groups cached under its old id.
     private _onResourceChange(resource: BindResource): void
     {
         const keys = this._keysByResource.get(resource);
@@ -249,15 +269,7 @@ export class BindGroupSystem implements System
 
             delete this._hash[key];
 
-            if (!entry) continue;
-
-            for (let i = 0; i < entry.resources.length; i++)
-            {
-                const other = entry.resources[i];
-                const otherKeys = other !== resource ? this._keysByResource.get(other) : undefined;
-
-                if (otherKeys?.delete(key) && otherKeys.size === 0) this._untrack(other);
-            }
+            entry?.unload();
         }
     }
 
