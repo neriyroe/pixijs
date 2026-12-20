@@ -1,3 +1,4 @@
+import EventEmitter from 'eventemitter3';
 import { isPow2, nextPow2 } from '../../../../maths/misc/pow2';
 import { deprecation, v8_21_0 } from '../../../../utils/logging/deprecation';
 import { warn } from '../../../../utils/logging/warn';
@@ -35,7 +36,7 @@ function formatId(format: string): number
     return (formatIds[format] = nextFormatId++);
 }
 
-/** Rounds a size up to its class: four classes an octave (32px steps up to 256), so at most a quarter is spare. */
+/** @param pixels - Physical extent to round up to one of four sizes per octave. */
 function sizeClass(pixels: number): number
 {
     const step = Math.max(minClassStep, nextPow2(pixels) / 8);
@@ -77,10 +78,12 @@ function flagBits(format: TEXTURE_FORMATS, scaleMode: SCALE_MODE, renderTarget: 
  * Stores collection of temporary render textures, sized to a class a little above the request or to the screen.
  * Textures are bucketed by size, flags, format, render use and scale mode, so one pool can serve colour, float
  * and depth targets and upload-only textures side by side. Idle textures stay until {@link TexturePoolClass#trim}.
+ *
+ * Emits `evict` just before it destroys idle textures, so anything still holding one can release it first.
  * @category rendering
  * @advanced
  */
-export class TexturePoolClass
+export class TexturePoolClass extends EventEmitter<{ evict: [] }>
 {
     /** The default options for texture pool */
     public textureOptions: TextureSourceOptions;
@@ -105,6 +108,7 @@ export class TexturePoolClass
      */
     constructor(textureOptions?: TextureSourceOptions)
     {
+        super();
         this.textureOptions = textureOptions || {};
     }
 
@@ -244,6 +248,42 @@ export class TexturePoolClass
             };
         }
 
+        return this._getTexture(options);
+    }
+
+    /**
+     * Gets a pooled texture that covers the same area as another texture at a resolution of its own, so
+     * texture coordinates for one address the same point in the other. Use it for a texture a shader
+     * samples with the coordinates of the other, such as the backdrop a filter reads alongside its input.
+     *
+     * The backing size is the other texture's scaled by the two resolutions, so it is not rounded to a
+     * size class or capped to a screen. A size that does not scale to whole pixels is rounded up, which
+     * leaves the two under a pixel apart at the far edge.
+     * @param texture - The texture to line up with.
+     * @param resolution - The resolution of the new texture.
+     * @param format - The format of the new texture. Defaults to the pool's.
+     * @returns A pooled texture with a frame the size of the given texture's.
+     * @internal
+     */
+    public getAlignedTexture(texture: Texture, resolution: number, format?: TEXTURE_FORMATS): Texture
+    {
+        const source = texture.source;
+        const scale = resolution / source._resolution;
+
+        return this._getTexture(
+            { width: texture.frame.width, height: texture.frame.height, resolution, format },
+            toPixels(source.pixelWidth, scale),
+            toPixels(source.pixelHeight, scale),
+        );
+    }
+
+    /**
+     * @param options - The request, including the frame size.
+     * @param alignedWidth - Exact backing width for an aligned texture.
+     * @param alignedHeight - Exact backing height for an aligned texture.
+     */
+    private _getTexture(options: TexturePoolRequest, alignedWidth?: number, alignedHeight?: number): Texture
+    {
         const frameWidth = options.width;
         const frameHeight = options.height;
         const resolution = options.resolution ?? 1;
@@ -255,8 +295,8 @@ export class TexturePoolClass
 
         const pixelWidth = toPixels(frameWidth, resolution);
         const pixelHeight = toPixels(frameHeight, resolution);
-        const textureWidth = this._fitWidth(pixelWidth);
-        const textureHeight = this._fitHeight(pixelHeight);
+        const textureWidth = alignedWidth ?? this._fitWidth(pixelWidth, resolution);
+        const textureHeight = alignedHeight ?? this._fitHeight(pixelHeight, resolution);
 
         // #if _DEBUG
         if (textureWidth > maxKeyDimension || textureHeight > maxKeyDimension)
@@ -268,19 +308,25 @@ export class TexturePoolClass
 
         const flags = flagBits(format, scaleMode, renderTarget);
         const key = (width: number, height: number) => sizeBits(width, height, antialias, autoGenerateMipmaps) + flags;
-        // a frame that fills its class has no clear border to keep, so it never takes a larger texture
-        const wider = textureWidth > pixelWidth ? this._fitWidth(textureWidth + 1) : textureWidth;
-        const taller = textureHeight > pixelHeight ? this._fitHeight(textureHeight + 1) : textureHeight;
+        const created = key(textureWidth, textureHeight);
+        let texture = this._takeIdle(created);
 
-        let texture = this._takeIdle(key(textureWidth, textureHeight))
-            ?? this._takeIdle(key(wider, textureHeight))
-            ?? this._takeIdle(key(textureWidth, taller))
-            ?? this._takeIdle(key(wider, taller));
+        // Only ordinary requests with a clear border may borrow a larger backing.
+        if (!texture && alignedWidth === undefined)
+        {
+            const wider = textureWidth > pixelWidth ? this._fitWidth(textureWidth + 1, resolution) : textureWidth;
+            const taller = textureHeight > pixelHeight ? this._fitHeight(textureHeight + 1, resolution) : textureHeight;
+
+            if (wider > textureWidth) texture = this._takeIdle(key(wider, textureHeight));
+            if (!texture && taller > textureHeight)
+            {
+                texture = this._takeIdle(key(textureWidth, taller));
+                if (!texture && wider > textureWidth) texture = this._takeIdle(key(wider, taller));
+            }
+        }
 
         if (!texture)
         {
-            const created = key(textureWidth, textureHeight);
-
             texture = this.createTexture({
                 width: textureWidth,
                 height: textureHeight,
@@ -329,19 +375,19 @@ export class TexturePoolClass
     public getOptimalSize(frameWidth: number, frameHeight: number, resolution = 1): Size
     {
         return {
-            width: this._fitWidth(toPixels(frameWidth, resolution)),
-            height: this._fitHeight(toPixels(frameHeight, resolution)),
+            width: this._fitWidth(toPixels(frameWidth, resolution), resolution),
+            height: this._fitHeight(toPixels(frameHeight, resolution), resolution),
         };
     }
 
-    private _fitWidth(pixelWidth: number): number
+    private _fitWidth(pixelWidth: number, resolution: number): number
     {
-        return this._fit(pixelWidth, this._screens.getFittingWidth(pixelWidth));
+        return this._fit(pixelWidth, this._screens.getFittingWidth(pixelWidth, resolution));
     }
 
-    private _fitHeight(pixelHeight: number): number
+    private _fitHeight(pixelHeight: number, resolution: number): number
     {
-        return this._fit(pixelHeight, this._screens.getFittingHeight(pixelHeight));
+        return this._fit(pixelHeight, this._screens.getFittingHeight(pixelHeight, resolution));
     }
 
     private _fit(pixels: number, screen: number | undefined): number
@@ -420,11 +466,8 @@ export class TexturePoolClass
 
         if (!textures)
         {
-            // the bucket this texture belongs to was pruned (its size no longer matches a screen),
-            // so there is nothing to return it to - destroy it rather than resurrect a dead bucket
-            delete this._poolKey[uid];
-            delete this._poolStyle[uid];
-            renderTexture.destroy(true);
+            // A pruned size has no bucket left to return to.
+            this._dropTextures([renderTexture], true);
 
             return;
         }
@@ -433,7 +476,7 @@ export class TexturePoolClass
         textures.push(renderTexture);
     }
 
-    /** Destroys textures idle for `idleTime` ms or longer (every idle one by default); call it between renders. */
+    /** @param idleTime - Release textures idle at least this many milliseconds between renders. */
     public trim(idleTime = 0): void
     {
         const now = performance.now();
@@ -452,7 +495,7 @@ export class TexturePoolClass
     /** Every texture waiting idle in the pool, for callers that account for what it holds. */
     public *idleTextures(): IterableIterator<Texture>
     {
-        for (const textures of this._buckets.values()) yield* textures;
+        for (const textures of this._buckets.values()) yield *textures;
     }
 
     /**
@@ -465,10 +508,11 @@ export class TexturePoolClass
      * @param rendererUid - The uid of the renderer, used to update or remove this screen later.
      * @param pixelWidth - The width of the screen in physical pixels.
      * @param pixelHeight - The height of the screen in physical pixels.
+     * @param resolution - The screen resolution for fitting requests at a different density. Defaults to 1.
      */
-    public setScreenSize(rendererUid: number, pixelWidth: number, pixelHeight: number): void
+    public setScreenSize(rendererUid: number, pixelWidth: number, pixelHeight: number, resolution = 1): void
     {
-        if (!this._screens.set(rendererUid, pixelWidth, pixelHeight)) return;
+        if (!this._screens.set(rendererUid, pixelWidth, pixelHeight, resolution)) return;
 
         this._pruneScreenTextures();
     }
@@ -513,6 +557,8 @@ export class TexturePoolClass
      */
     private _dropTextures(textures: Texture[], destroy: boolean): void
     {
+        if (destroy && textures.length > 0) this.emit('evict');
+
         for (let i = 0; i < textures.length; i++)
         {
             const texture = textures[i];

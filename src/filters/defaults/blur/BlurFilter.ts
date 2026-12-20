@@ -258,6 +258,17 @@ export class BlurFilter extends Filter
         }
     }
 
+    public override destroy(destroyPrograms = false): void
+    {
+        // the blur passes own their bind groups, uniform groups and destroy
+        // listeners, so the base destroy would leave them behind
+        this.blurXFilter.destroy(destroyPrograms);
+        this.blurYFilter.destroy(destroyPrograms);
+        (this.blurXFilter as null) = null;
+        (this.blurYFilter as null) = null;
+        super.destroy(destroyPrograms);
+    }
+
     protected updatePadding(): void
     {
         if (this._repeatEdgePixels)
@@ -268,14 +279,6 @@ export class BlurFilter extends Filter
         {
             this.padding = Math.max(Math.abs(this.blurXFilter.blur), Math.abs(this.blurYFilter.blur)) * 2;
         }
-    }
-
-    /** Releases both owned passes before their borrowed renderer resources are retired. */
-    public override destroy(destroyPrograms = false): void
-    {
-        this.blurXFilter.destroy(destroyPrograms);
-        this.blurYFilter.destroy(destroyPrograms);
-        super.destroy(destroyPrograms);
     }
 
     /**

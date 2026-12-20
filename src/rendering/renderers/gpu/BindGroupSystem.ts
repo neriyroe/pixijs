@@ -14,32 +14,48 @@ import type { BindResource } from './shader/BindResource';
 import type { GpuProgram } from './shader/GpuProgram';
 import type { WebGPURenderer } from './WebGPURenderer';
 
+// Cache ids come from this counter, not uid(), because resetUids() could give two live systems the same id
+let nextCacheId = 0;
+
 /**
  * A cached native bind group, shaped so the renderer's GC can sweep it. Cache keys are built from
  * resource ids that change whenever a resource is unloaded, resized or destroyed, so an entry that
  * stops being requested can never be hit again and would otherwise live as long as the device.
  * @internal
  */
-class GpuBindGroupEntry implements GCable
+export class GpuBindGroupEntry implements GCable
 {
     public gpuBindGroup: GPUBindGroup;
     public _gcLastUsed: number;
     public readonly autoGarbageCollect = true;
     /** Part of the {@link GCable} contract; a cached bind group owns no per-renderer GPU data. */
     public readonly _gpuData: GCable['_gpuData'] = null;
-    public readonly resources: BindResource[];
+
+    /** The {@link BindGroup#_keyLow} of the resources the native group was built from. */
+    public readonly keyLow: number;
+    /** The {@link BindGroup#_keyHigh} of the resources the native group was built from. */
+    public readonly keyHigh: number;
+    /** The program layout and group index the native group was built for. */
+    public readonly layoutKey: number;
+    /**
+     * The id of the cache that built the native group. Each renderer, and each device a renderer restores,
+     * gets a new cache id, so an entry answers only for the system and device that built it.
+     */
+    public readonly cacheId: number;
 
     constructor(
-        gpuBindGroup: GPUBindGroup,
-        now: number,
-        resources: BindResource[],
-        public readonly key: string,
-        private readonly _release: (entry: GpuBindGroupEntry) => void,
+        gpuBindGroup: GPUBindGroup, now: number, keyLow: number, keyHigh: number, layoutKey: number, cacheId: number,
+        public readonly slot: number,
+        public resources: BindResource[],
+        private _release: (entry: GpuBindGroupEntry) => void,
     )
     {
         this.gpuBindGroup = gpuBindGroup;
         this._gcLastUsed = now;
-        this.resources = resources;
+        this.keyLow = keyLow;
+        this.keyHigh = keyHigh;
+        this.layoutKey = layoutKey;
+        this.cacheId = cacheId;
     }
 
     /**
@@ -49,10 +65,16 @@ class GpuBindGroupEntry implements GCable
      */
     public unload(): void
     {
-        if (!this.gpuBindGroup) return;
-
         this.gpuBindGroup = null;
-        this._release(this);
+        this.detach();
+    }
+
+    /** Stops tracking this slot when a different key replaces it. */
+    public detach(): void
+    {
+        this._release?.(this);
+        this.resources = null;
+        this._release = null;
     }
 }
 
@@ -73,9 +95,15 @@ export class BindGroupSystem implements System
 
     private readonly _renderer: WebGPURenderer;
 
-    private _hash: Record<string, GpuBindGroupEntry> = Object.create(null);
-    private readonly _keysByResource = new Map<BindResource, Set<string>>();
+    /**
+     * The cached native bind groups, one per slot. A slot is 30 bits of the content and layout keys,
+     * which keeps it a small integer; the entry holds the whole of both keys and a hit compares them.
+     * Two different keys that land on one slot replace each other.
+     */
+    private _hash: Record<number, GpuBindGroupEntry> = Object.create(null);
+    private readonly _keysByResource = new Map<BindResource, Set<number>>();
     private _gpu: GPU;
+    private _cacheId = 0;
 
     constructor(renderer: WebGPURenderer)
     {
@@ -90,9 +118,10 @@ export class BindGroupSystem implements System
 
     protected contextChange(gpu: GPU): void
     {
-        this._gpu = gpu;
-        this._hash = Object.create(null);
         this._untrackAll();
+        this._gpu = gpu;
+        this._cacheId = ++nextCacheId;
+        this._hash = Object.create(null);
     }
 
     public getBindGroup(bindGroup: BindGroup, program: GpuProgram, groupIndex: number): GPUBindGroup
@@ -102,39 +131,76 @@ export class BindGroupSystem implements System
         // Two programs with different layouts cannot share a GPUBindGroup,
         // even if they use the same resources.
         // Bit shift combines layoutKey and groupIndex into single number (groupIndex < 16)
-        const key = bindGroup._getCacheKey((program._layoutKey << 4) | groupIndex);
-        const entry = this._hash[key];
+        const layoutKey = (program._layoutKey << 4) | groupIndex;
+        let entry = bindGroup._gpuEntry;
 
-        // a swept slot holds null rather than being deleted, so this covers both kinds of miss
-        if (entry)
+        // An unchanged group can reuse the entry it last resolved to. The entry must not be swept,
+        // must match this layout, and must come from this system's cache on its current device.
+        if (entry !== null
+            && bindGroup._gpuEntryLayoutKey === layoutKey
+            && entry.gpuBindGroup !== null
+            && entry.cacheId === this._cacheId)
         {
             entry._gcLastUsed = this._renderer.gc.now;
 
             return entry.gpuBindGroup;
         }
 
-        return this._createBindGroup(key, bindGroup, program, groupIndex);
+        const keyLow = bindGroup._keyLow;
+        const keyHigh = bindGroup._keyHigh;
+        const slot = (keyLow ^ Math.imul(layoutKey + 1, 0x9E3779B1)) & 0x3FFFFFFF;
+
+        entry = this._hash[slot];
+
+        // a swept slot holds null rather than being deleted, so this covers both kinds of miss
+        if (entry && entry.keyLow === keyLow && entry.keyHigh === keyHigh && entry.layoutKey === layoutKey)
+        {
+            entry._gcLastUsed = this._renderer.gc.now;
+        }
+        else
+        {
+            const tracked: BindResource[] = [];
+            const gpuBindGroup = this._createBindGroup(bindGroup, program, groupIndex, tracked);
+
+            // A displaced entry can still serve its original group, but no longer owns the slot.
+            entry?.detach();
+
+            entry = new GpuBindGroupEntry(
+                gpuBindGroup, this._renderer.gc.now, keyLow, keyHigh, layoutKey, this._cacheId,
+                slot, tracked, this._release,
+            );
+            this._hash[slot] = entry;
+            for (let i = 0; i < tracked.length; i++) this._track(tracked[i], slot);
+        }
+
+        bindGroup._gpuEntry = entry;
+        bindGroup._gpuEntryLayoutKey = layoutKey;
+
+        return entry.gpuBindGroup;
     }
 
-    private _createBindGroup(key: string, group: BindGroup, program: GpuProgram, groupIndex: number): GPUBindGroup
+    private _createBindGroup(
+        group: BindGroup, program: GpuProgram, groupIndex: number, tracked: BindResource[]
+    ): GPUBindGroup
     {
         const device = this._gpu.device;
-        const groupLayout = program.layout[groupIndex];
+        const programLayout = program.layout[groupIndex];
+        const groupLayout = group.layout;
         const entries: GPUBindGroupEntry[] = [];
-        const tracked: BindResource[] = [];
         const renderer = this._renderer;
 
-        for (const j in groupLayout)
+        for (const j in programLayout)
         {
-            // resources may be keyed by resource name or by binding index — try the name first
-            const resource: BindResource = group.resources[j] ?? group.resources[groupLayout[j]];
+            // a group keyed by name holds the shader's binding at the number its layout gives the name;
+            // a group keyed by number holds it at the shader's own number
+            const resource: BindResource = group.resources[groupLayout ? groupLayout[j] : programLayout[j]];
 
-            // a destroyed resource leaves a null slot (see BindGroup.onResourceChange) or may
-            // have been handed in already destroyed — either way this group cannot render
+            // no resource: never set, nulled by a destroy (see BindGroup.onResourceChange), handed in
+            // already destroyed, or a name the group's layout does not have; none of them can render
             if (!resource || resource.destroyed)
             {
-                throw new Error(`[BindGroup] the resource bound as '${j}' was destroyed while a shader still uses it. `
-                    + 'Remove it from the shader before destroying it.');
+                throw new Error(`[BindGroup] no usable resource for the shader's '${j}' binding: it was never set, `
+                    + 'was destroyed while a shader still uses it, or is missing from the bind group\'s layout.');
             }
 
             let gpuResource: GPUSampler | GPUTextureView | GPUExternalTexture | GPUBufferBinding;
@@ -171,7 +237,8 @@ export class BindGroupSystem implements System
                 gpuResource = {
                     buffer: renderer.buffer.getGPUBuffer(bufferResource.buffer),
                     offset: bufferResource.offset,
-                    size: bufferResource.size ?? bufferResource.buffer.descriptor.size,
+                    // undefined binds the rest of the buffer after the offset
+                    size: bufferResource.size,
                 };
             }
             else if (resource._resourceType === 'textureSampler')
@@ -193,30 +260,24 @@ export class BindGroupSystem implements System
                 gpuResource = renderer.texture.getTextureView(textureView.source, textureView.viewDescriptor);
             }
 
+            // Samplers with equal style share an id independently of their lifetimes.
+            if (resource._resourceType !== 'textureSampler') tracked.push(resource);
+
             entries.push({
-                binding: groupLayout[j],
+                binding: programLayout[j],
                 resource: gpuResource,
             });
-
-            // samplers share ids by content, so another style's change says nothing about this group
-            if (resource._resourceType !== 'textureSampler') tracked.push(resource);
         }
 
         const layout = renderer.shader.getProgramData(program).bindGroups[groupIndex];
 
-        const gpuBindGroup = device.createBindGroup({
+        return device.createBindGroup({
             layout,
             entries,
         });
-
-        this._hash[key] = new GpuBindGroupEntry(gpuBindGroup, renderer.gc.now, tracked, key, this._release);
-
-        for (let i = 0; i < tracked.length; i++) this._track(tracked[i], key);
-
-        return gpuBindGroup;
     }
 
-    private _track(resource: BindResource, key: string): void
+    private _track(resource: BindResource, key: number): void
     {
         let keys = this._keysByResource.get(resource);
 
@@ -238,6 +299,8 @@ export class BindGroupSystem implements System
 
     private _untrackAll(): void
     {
+        for (const slot in this._hash) this._hash[slot]?.unload();
+
         for (const resource of this._keysByResource.keys()) resource.off?.('change', this._onResourceChange, this);
 
         this._keysByResource.clear();
@@ -250,7 +313,7 @@ export class BindGroupSystem implements System
         {
             const keys = this._keysByResource.get(resource);
 
-            if (keys?.delete(entry.key) && keys.size === 0) this._untrack(resource);
+            if (keys?.delete(entry.slot) && keys.size === 0) this._untrack(resource);
         }
     };
 

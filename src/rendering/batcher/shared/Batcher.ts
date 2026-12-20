@@ -507,9 +507,8 @@ export abstract class Batcher
 
         const buffer = this.geometry.buffers[0];
 
-        // A deferred upload (e.g. WebGL) may still need words outside this edit.
-        const start = buffer._updateID ? 0 : this._dirtyStart;
-        const end = buffer._updateID ? this.attributeSize : Math.min(this._dirtyEnd, this.attributeSize);
+        const start = this._dirtyStart;
+        const end = Math.min(this._dirtyEnd, this.attributeSize);
 
         this.dirty = false;
         if (end > start) buffer.update((end - start) * 4, start * 4);

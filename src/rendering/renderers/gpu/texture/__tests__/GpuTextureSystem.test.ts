@@ -232,8 +232,11 @@ describeLocalOnly('GpuTextureSystem render use', () =>
         const target = renderer.texture.initSource(new TextureSource({ width: 4, height: 4, renderTarget: true }));
         const rendered = renderer.texture.initSource(RenderTexture.create({ width: 4, height: 4 }).source);
 
-        expect([plain, rows].map(renders)).toEqual([false, false]);
-        expect([image, target, rendered].map(renders)).toEqual([true, true, true]);
+        expect(renders(plain)).toBe(false);
+        expect(renders(rows)).toBe(false);
+        expect(renders(image)).toBe(true);
+        expect(renders(target)).toBe(true);
+        expect(renders(rendered)).toBe(true);
         // a copy out of any texture costs nothing to allow, so extract keeps working on uploads
         expect(rows.usage & GPUTextureUsage.COPY_SRC).toBeTruthy();
     });
@@ -254,7 +257,9 @@ describeLocalOnly('GpuTextureSystem render use', () =>
     {
         const image = GpuTextureSystem.uploadExtensions.image;
 
-        GpuTextureSystem.uploadExtensions.image = { type: 'image', upload: () => undefined, needsRenderAttachment: () => false };
+        GpuTextureSystem.uploadExtensions.image = {
+            type: 'image', upload: () => undefined, needsRenderAttachment: () => false,
+        };
 
         try
         {
@@ -277,6 +282,20 @@ describeLocalOnly('GpuTextureSystem render use', () =>
 
 describeLocalOnly('GpuTextureSystem memory count', () =>
 {
+    it('counts shared color samples once and releases them with their texture', async () =>
+    {
+        renderer = await getWebGPURenderer();
+        const before = renderer.texture.gpuBytes;
+        const source = new TextureSource({ width: 8, height: 8, format: 'rgba8unorm', antialias: true, renderTarget: true });
+        const samples = renderer.texture.getMsaaTexture(source);
+
+        expect(renderer.texture.getMsaaTexture(source)).toBe(samples);
+        expect(renderer.texture.gpuBytes - before).toBe(8 * 8 * 4 * (1 + 4));
+
+        source.unload();
+        expect(renderer.texture.gpuBytes).toBe(before);
+    });
+
     it('should count the bytes of what it creates and drop them when they go', async () =>
     {
         renderer = (await getWebGPURenderer()) as WebGPURenderer;

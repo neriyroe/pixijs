@@ -64,7 +64,7 @@ export class GpuMsaaRestore
             width: colorTexture.pixelWidth,
             height: colorTexture.pixelHeight,
             resolution: 1,
-            format: gpuRenderTarget.msaaTextures[index].format,
+            format: colorTexture.format,
             autoGenerateMipmaps: false,
             // every restore copies into it afresh, so an idle one can be freed and re-created on the next restore
             autoGarbageCollect: true,
