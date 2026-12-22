@@ -106,16 +106,23 @@ function generateTextureBatchBindGroup(textures: TextureSource[], size: number, 
 
     let bindIndex = 0;
 
-    for (let i = 0; i < maxTextures; i++)
+    for (let i = 0; i < size; i++)
     {
-        const texture = i < size ? textures[i] : Texture.EMPTY.source;
-
-        bindGroupResources[bindIndex++] = texture.source;
-        bindGroupResources[bindIndex++] = texture.style;
+        bindGroupResources[bindIndex++] = textures[i].source;
+        bindGroupResources[bindIndex++] = textures[i].style;
     }
 
-    // pad out with empty textures
     const bindGroup = new TextureBatchBindGroup(bindGroupResources, key);
+
+    // The empty texture never changes and cannot be destroyed, so the padding slots take no listener:
+    // watched, every cached group would stay on its listener list and slow each later removal.
+    const empty = Texture.EMPTY.source;
+
+    for (let i = size; i < maxTextures; i++)
+    {
+        bindGroup.setResourceUnwatched(empty, bindIndex++);
+        bindGroup.setResourceUnwatched(empty.style, bindIndex++);
+    }
 
     cachedGroups[key] = bindGroup;
 
