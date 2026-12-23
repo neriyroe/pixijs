@@ -31,7 +31,8 @@ function bucketKey(width: number, height: number): number
 }
 
 /**
- * CanvasPool is a utility class that manages a pool of reusable canvas elements
+ * CanvasPool is a utility class that manages a pool of reusable canvas elements.
+ * Idle canvases stay until {@link CanvasPoolClass#trim}.
  * @category rendering
  * @internal
  */
@@ -41,6 +42,8 @@ export class CanvasPoolClass
 
     /** idle canvases, keyed by size */
     private readonly _buckets = new Map<number, CanvasAndContext[]>();
+    /** when each idle canvas came back to the pool */
+    private readonly _idleSince = new WeakMap<CanvasAndContext, number>();
     /** the screens this pool is sizing its canvases for */
     private readonly _screens = new ScreenSizeRegistry();
 
@@ -177,7 +180,24 @@ export class CanvasPoolClass
         canvasAndContext.context.resetTransform();
         canvasAndContext.context.clearRect(0, 0, width, height);
 
+        this._idleSince.set(canvasAndContext, performance.now());
         canvases.push(canvasAndContext);
+    }
+
+    /** @param idleTime - Release canvases idle at least this many milliseconds. */
+    public trim(idleTime = 0): void
+    {
+        const now = performance.now();
+
+        for (const canvases of this._buckets.values())
+        {
+            // returns push in time order, so each bucket's longest idle canvases lead it
+            let expired = 0;
+
+            while (expired < canvases.length && now - this._idleSince.get(canvases[expired]) >= idleTime) expired++;
+
+            canvases.splice(0, expired);
+        }
     }
 
     /**

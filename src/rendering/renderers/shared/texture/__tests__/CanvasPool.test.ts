@@ -158,6 +158,28 @@ describe('CanvasPool', () =>
         expect(pool.getOptimalCanvasAndContext(1280, 720).canvas).not.toBe(canvasAndContext.canvas);
     });
 
+    it('should let go of the canvases that waited long enough, and only of those', () =>
+    {
+        const now = jest.spyOn(performance, 'now').mockReturnValue(1000);
+        const [old, recent, busy] = [0, 1, 2].map(() => pool.getOptimalCanvasAndContext(64, 64));
+
+        pool.returnCanvasAndContext(old);
+        now.mockReturnValue(2000);
+        pool.returnCanvasAndContext(recent);
+        now.mockReturnValue(2500);
+        pool.trim(1000);
+
+        expect(pool.getOptimalCanvasAndContext(64, 64)).toBe(recent);
+        expect([old, recent, busy]).not.toContain(pool.getOptimalCanvasAndContext(64, 64));
+
+        pool.returnCanvasAndContext(busy);
+        pool.trim();
+
+        expect(pool.getOptimalCanvasAndContext(64, 64)).not.toBe(busy);
+
+        now.mockRestore();
+    });
+
     it('should keep enableFullScreen as a deprecated accessor', () =>
     {
         const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => { /* silence the deprecation */ });
